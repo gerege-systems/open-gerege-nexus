@@ -59,6 +59,7 @@ import (
 
 	"github.com/digitorus/pdf"
 	"github.com/digitorus/pdfsign/sign"
+	"github.com/gerege-systems/open-gerege-nexus/backend/internal/kernel/eidrp"
 	"github.com/pdfcpu/pdfcpu/pkg/api"
 	pdfcpumodel "github.com/pdfcpu/pdfcpu/pkg/pdfcpu/model"
 	pdfcputypes "github.com/pdfcpu/pdfcpu/pkg/pdfcpu/types"
@@ -202,7 +203,7 @@ func NewUsecase(store cache, cfg Config) (Usecase, error) {
 	return &usecase{
 		cache:       store,
 		cfg:         cfg,
-		client:      &http.Client{Timeout: 15 * time.Second},
+		client:      eidrp.HTTPClient(15 * time.Second),
 		assetClient: newAssetFetchClient(15 * time.Second),
 		signer:      signer,
 		signerErr:   err,

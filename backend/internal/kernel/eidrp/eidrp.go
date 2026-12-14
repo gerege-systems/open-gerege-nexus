@@ -199,7 +199,7 @@ func NewClient(base, rpUUID, rpName, secret, certLevel string) Client {
 	}
 	return &client{
 		base: base, rpUUID: rpUUID, rpName: rpName, secret: secret, certLevel: certLevel,
-		http: &http.Client{Timeout: httpTimeout},
+		http: HTTPClient(httpTimeout),
 	}
 }
 
