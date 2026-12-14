@@ -139,6 +139,10 @@ type StartResult struct {
 	// `{DeviceLinkBase}?sessionId=…&vc=…`; empty when eID sent none or sent
 	// something that is not an https URL.
 	DeviceLinkBase string
+	// Link is what this server keeps to build the session's v3 device links
+	// (devicelink.go): the token, the secret and the values sent. Device-link
+	// sessions only; the secret in it never leaves the server.
+	Link *DeviceLink
 }
 
 // SessionResult is one poll. Identity is filled only on COMPLETE.
@@ -199,7 +203,7 @@ func NewClient(base, rpUUID, rpName, secret, certLevel string) Client {
 	}
 	return &client{
 		base: base, rpUUID: rpUUID, rpName: rpName, secret: secret, certLevel: certLevel,
-		http: &http.Client{Timeout: httpTimeout},
+		http: HTTPClient(httpTimeout),
 	}
 }
 
@@ -257,11 +261,43 @@ func (c *client) newAuthBody(displayText, callbackURL string) (authInitiateBody,
 	}, nil
 }
 
+// deviceLinkInitiateBody is the documented RP-API v3 device-link initiate: the
+// challenge under signatureProtocolParameters and the interactions as one
+// base64 string. A device link's authCode covers that string exactly as sent,
+// so it is built here once and kept rather than re-serialised later.
+type deviceLinkInitiateBody struct {
+	RelyingPartyUUID            string `json:"relyingPartyUUID"`
+	RelyingPartyName            string `json:"relyingPartyName"`
+	CertificateLevel            string `json:"certificateLevel"`
+	SignatureProtocol           string `json:"signatureProtocol"`
+	SignatureProtocolParameters struct {
+		RPChallenge                  string `json:"rpChallenge"`
+		SignatureAlgorithm           string `json:"signatureAlgorithm"`
+		SignatureAlgorithmParameters struct {
+			HashAlgorithm string `json:"hashAlgorithm"`
+		} `json:"signatureAlgorithmParameters"`
+	} `json:"signatureProtocolParameters"`
+	Interactions       string `json:"interactions"`
+	InitialCallbackURL string `json:"initialCallbackUrl,omitempty"`
+}
+
 func (c *client) QRInitiate(ctx context.Context, displayText, callbackURL, _ string) (*StartResult, error) {
-	body, err := c.newAuthBody(displayText, callbackURL)
+	legacy, err := c.newAuthBody(displayText, callbackURL)
 	if err != nil {
 		return nil, fmt.Errorf("eid: build the challenge: %w", err)
 	}
+	interactions, err := json.Marshal(legacy.Interactions)
+	if err != nil {
+		return nil, err
+	}
+	var body deviceLinkInitiateBody
+	body.RelyingPartyUUID, body.RelyingPartyName, body.CertificateLevel = legacy.RelyingPartyUUID, legacy.RelyingPartyName, legacy.CertificateLevel
+	body.SignatureProtocol = legacy.SignatureProtocol
+	body.SignatureProtocolParameters.RPChallenge = legacy.RPChallenge
+	body.SignatureProtocolParameters.SignatureAlgorithm = "rsassa-pss"
+	body.SignatureProtocolParameters.SignatureAlgorithmParameters.HashAlgorithm = "SHA-256"
+	body.Interactions = base64.StdEncoding.EncodeToString(interactions)
+	body.InitialCallbackURL = callbackURL
 	raw, status, err := c.post(ctx, "/authentication/device-link/anonymous", body)
 	if err != nil {
 		return nil, err
@@ -269,24 +305,40 @@ func (c *client) QRInitiate(ctx context.Context, displayText, callbackURL, _ str
 	if err := checkInitiateStatus(raw, status); err != nil {
 		return nil, err
 	}
+	receivedAt := time.Now()
 	var out struct {
 		SessionID      string          `json:"sessionID"`
 		SessionToken   string          `json:"sessionToken"`
+		SessionSecret  string          `json:"sessionSecret"`
 		VC             json.RawMessage `json:"vc"`
 		DeviceLinkBase string          `json:"deviceLinkBase"`
+		ExpiresAt      string          `json:"expiresAt"`
 	}
 	if err := json.Unmarshal(raw, &out); err != nil || out.SessionID == "" {
 		return nil, fmt.Errorf("eid initiate: no session id in the answer: %s", snippet(raw))
 	}
-	// What the QR encodes is the bare session id, not a device-link URL. The
-	// eID app's scanner reads a UUID and resolves it against its own server; a
-	// `https://…/dl?deviceLinkType=…` URL is something it cannot parse.
-	return &StartResult{
+	var link *DeviceLink
+	if out.SessionToken != "" && out.SessionSecret != "" && httpsBase(out.DeviceLinkBase) != "" {
+		link = &DeviceLink{
+			Base: out.DeviceLinkBase, SessionToken: out.SessionToken, SessionSecret: out.SessionSecret,
+			SessionType: "auth", Challenge: body.SignatureProtocolParameters.RPChallenge, RPName: body.RelyingPartyName,
+			Interactions: body.Interactions, CallbackURL: callbackURL, ReceivedAt: receivedAt,
+		}
+	}
+	// With a session token and secret (eID's RP-API v3) the QR carries a signed
+	// device link, built by the caller from Link every second; an older eID
+	// answered without them and its app scanned the bare session id.
+	result := &StartResult{
 		SessionID:        out.SessionID,
 		VerificationCode: parseVerificationCode(out.VC),
-		DeviceLinkURL:    out.SessionID,
-		DeviceLinkBase:   httpsBase(out.DeviceLinkBase),
-	}, nil
+		ExpiresAt:        out.ExpiresAt,
+		Link:             link,
+	}
+	if link == nil {
+		result.DeviceLinkURL = out.SessionID
+		result.DeviceLinkBase = httpsBase(out.DeviceLinkBase)
+	}
+	return result, nil
 }
 
 // httpsBase keeps a device-link base only when it is an absolute https URL

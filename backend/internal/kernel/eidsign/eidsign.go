@@ -59,6 +59,7 @@ import (
 
 	"github.com/digitorus/pdf"
 	"github.com/digitorus/pdfsign/sign"
+	"github.com/gerege-systems/open-gerege-nexus/backend/internal/kernel/eidrp"
 	"github.com/pdfcpu/pdfcpu/pkg/api"
 	pdfcpumodel "github.com/pdfcpu/pdfcpu/pkg/pdfcpu/model"
 	pdfcputypes "github.com/pdfcpu/pdfcpu/pkg/pdfcpu/types"
@@ -102,7 +103,10 @@ type cache interface {
 // Config is the relying party as eID knows it, plus this server's own signing
 // certificate.
 type Config struct {
-	V3BaseURL string // https://eidmongolia.mn — the /v3 is added per path
+	// V3BaseURL is the RP-API's base, paths are added to it as they stand:
+	// https://rp.eidmongolia.mn, or https://eidmongolia.mn/v3 where the API
+	// lives under /v3. A bare https://eidmongolia.mn is taken as the latter.
+	V3BaseURL string
 	RPUUID    string
 	RPName    string
 	APISecret string // sent as Bearer; empty means the registry is off and none is needed
@@ -202,7 +206,7 @@ func NewUsecase(store cache, cfg Config) (Usecase, error) {
 	return &usecase{
 		cache:       store,
 		cfg:         cfg,
-		client:      &http.Client{Timeout: 15 * time.Second},
+		client:      eidrp.HTTPClient(15 * time.Second),
 		assetClient: newAssetFetchClient(15 * time.Second),
 		signer:      signer,
 		signerErr:   err,
@@ -561,7 +565,7 @@ func (u *usecase) stampV3(ctx context.Context, v3SessionID, filename string, pdf
 	}
 	query := url.Values{}
 	query.Set("fileName", filename)
-	endpoint := strings.TrimRight(u.cfg.V3BaseURL, "/") + "/v3/signature/stamp/" +
+	endpoint := u.endpoint("/signature/stamp/") +
 		url.PathEscape(v3SessionID) + "?" + query.Encode()
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(pdfBytes))
@@ -683,18 +687,28 @@ func (u *usecase) setRPAuth(req *http.Request) {
 // startV3Sign opens the signature session and pushes PIN2 to the citizen.
 func (u *usecase) startV3Sign(ctx context.Context, etsi, digestB64, displayName, onBehalfOfOrg, displayText, fileName string) (sessionID, code string, err error) {
 	_ = displayName // eID takes the name from the certificate, not from us
+	// The RP-API v3 body as documented (developer.eidmongolia.mn, SDK
+	// sign.ts): the digest under signatureProtocolParameters, and the
+	// interactions as one base64 string of their JSON.
+	interactions, err := json.Marshal([]map[string]string{
+		{"type": "displayTextAndPIN", "displayText60": clampDisplayText(displayText)},
+	})
+	if err != nil {
+		return "", "", fmt.Errorf("eidsign: encode the interactions: %w", err)
+	}
 	body := map[string]any{
 		"relyingPartyUUID": u.cfg.RPUUID,
 		"relyingPartyName": u.cfg.RPName,
 		// QUALIFIED, unlike sign-in's ADVANCED. Accepting ADVANCED here would
 		// quietly produce something that is not a qualified signature.
 		"certificateLevel":  "QUALIFIED",
-		"signatureProtocol": "ACSP_V2",
-		"digest":            digestB64,
-		"hashType":          "SHA256",
-		"interactions": []map[string]string{
-			{"type": "displayTextAndPIN", "displayText60": clampDisplayText(displayText)},
+		"signatureProtocol": "RAW_DIGEST_SIGNATURE",
+		"signatureProtocolParameters": map[string]any{
+			"digest":                       digestB64,
+			"signatureAlgorithm":           "rsassa-pss",
+			"signatureAlgorithmParameters": map[string]string{"hashAlgorithm": "SHA-256"},
 		},
+		"interactions": base64.StdEncoding.EncodeToString(interactions),
 	}
 	if onBehalfOfOrg != "" {
 		body["onBehalfOf"] = onBehalfOfOrg
@@ -709,7 +723,7 @@ func (u *usecase) startV3Sign(ctx context.Context, etsi, digestB64, displayName,
 	if err != nil {
 		return "", "", fmt.Errorf("eidsign: encode the request: %w", err)
 	}
-	endpoint := strings.TrimRight(u.cfg.V3BaseURL, "/") + "/v3/signature/notification/etsi/" + url.PathEscape(etsi)
+	endpoint := u.endpoint("/signature/notification/etsi/") + url.PathEscape(etsi)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(encoded))
 	if err != nil {
 		return "", "", err
@@ -735,15 +749,37 @@ func (u *usecase) startV3Sign(ctx context.Context, etsi, digestB64, displayName,
 	}
 
 	var answer struct {
-		SessionID string `json:"sessionID"`
-		VC        struct {
-			Value string `json:"value"`
-		} `json:"vc"`
+		SessionID string          `json:"sessionID"`
+		VC        json.RawMessage `json:"vc"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&answer); err != nil {
 		return "", "", err
 	}
-	return answer.SessionID, answer.VC.Value, nil
+	return answer.SessionID, verificationCode(answer.VC), nil
+}
+
+// verificationCode reads vc in either of the shapes eID answers with: an
+// object {type, value} from a notification, or a bare string.
+func verificationCode(raw json.RawMessage) string {
+	var plain string
+	if json.Unmarshal(raw, &plain) == nil {
+		return plain
+	}
+	var wrapped struct {
+		Value string `json:"value"`
+	}
+	_ = json.Unmarshal(raw, &wrapped)
+	return wrapped.Value
+}
+
+// endpoint is the RP-API URL for a path. A base of bare
+// https://eidmongolia.mn keeps the /v3 its API lives under there.
+func (u *usecase) endpoint(path string) string {
+	base := strings.TrimRight(u.cfg.V3BaseURL, "/")
+	if parsed, err := url.Parse(base); err == nil && parsed.Host == "eidmongolia.mn" && parsed.Path == "" {
+		base += "/v3"
+	}
+	return base + path
 }
 
 // v3PollResult is one look at an eID signature session.
@@ -757,7 +793,7 @@ type v3PollResult struct {
 }
 
 func (u *usecase) pollV3(ctx context.Context, v3SessionID string) (v3PollResult, error) {
-	endpoint := strings.TrimRight(u.cfg.V3BaseURL, "/") + "/v3/session/" +
+	endpoint := u.endpoint("/session/") +
 		url.PathEscape(v3SessionID) + "?timeoutMs=1000"
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, http.NoBody)
 	if err != nil {
