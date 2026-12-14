@@ -108,6 +108,23 @@ type EIDService struct {
 	rpClient     coreeid.Client
 	mockMu       sync.Mutex
 	mockSessions map[string]mockSession
+	// links holds each live device-link session's means of building its
+	// signed links, by session id. In memory: a QR is shown by the browser
+	// that started it, against the instance that started it, for a few
+	// minutes.
+	linksMu sync.Mutex
+	links   map[string]keptLink
+}
+
+type keptLink struct {
+	link    coreeid.DeviceLink
+	expires time.Time
+}
+
+// QRLinks is a run of a session's QR links, one per second from now: the page
+// shows QRLinks[i] at i seconds and asks for the next run before it ends.
+type QRLinks struct {
+	QRLinks []string `json:"qr_links"`
 }
 
 type StartResult struct {
@@ -118,6 +135,12 @@ type StartResult struct {
 	DeviceLinkBase   string `json:"device_link_base,omitempty"`
 	VerificationCode string `json:"verification_code"`
 	ExpiresAt        string `json:"expires_at"`
+	// QRLinks: v3 device-link sessions only — the signed QR links for the next
+	// seconds; refresh them from /auth/eid/link (see QRLinks).
+	QRLinks []string `json:"qr_links,omitempty"`
+	// AppLink is the Web2App link a phone opens, for a session started with a
+	// callback.
+	AppLink string `json:"app_link,omitempty"`
 }
 
 type PollResult struct {
@@ -174,7 +197,60 @@ func NewEIDService() *EIDService {
 			valueOr(os.Getenv("EID_CERT_LEVEL"), "ADVANCED"),
 		),
 		mockSessions: make(map[string]mockSession),
+		links:        make(map[string]keptLink),
 	}
+}
+
+// qrRun is how many seconds of QR links one answer carries: eID refuses a QR
+// older than about twenty seconds, and the page fetches the next run well
+// before the last one is shown.
+const qrRun = 20
+
+func qrLinksFrom(link coreeid.DeviceLink, now time.Time) ([]string, error) {
+	out := make([]string, 0, qrRun)
+	for i := 0; i < qrRun; i++ {
+		l, err := link.URL(coreeid.LinkQR, "mon", now.Add(time.Duration(i)*time.Second))
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, l)
+	}
+	return out, nil
+}
+
+func (s *EIDService) keepLink(sessionID string, link coreeid.DeviceLink, expiresAt string) {
+	expires, err := time.Parse(time.RFC3339, expiresAt)
+	if err != nil {
+		expires = link.ReceivedAt.Add(5 * time.Minute)
+	}
+	now := time.Now()
+	s.linksMu.Lock()
+	defer s.linksMu.Unlock()
+	if s.links == nil {
+		s.links = make(map[string]keptLink)
+	}
+	for id, k := range s.links {
+		if now.After(k.expires) {
+			delete(s.links, id)
+		}
+	}
+	s.links[sessionID] = keptLink{link: link, expires: expires}
+}
+
+// QRLinks returns the next run of a device-link session's QR links. A session
+// this instance did not start, or one past its deadline, has none.
+func (s *EIDService) QRLinks(sessionID string) (*QRLinks, error) {
+	s.linksMu.Lock()
+	k, ok := s.links[strings.TrimSpace(sessionID)]
+	s.linksMu.Unlock()
+	if !ok || time.Now().After(k.expires) {
+		return nil, errors.New("no device-link session")
+	}
+	links, err := qrLinksFrom(k.link, time.Now())
+	if err != nil {
+		return nil, err
+	}
+	return &QRLinks{QRLinks: links}, nil
 }
 
 // Configured reports whether eID sign-in can be offered: mock mode, or both
@@ -204,7 +280,22 @@ func (s *EIDService) startDeviceLink(ctx context.Context, callbackURL string) (*
 	if err != nil {
 		return nil, err
 	}
-	return normalizeStart(started), nil
+	result := normalizeStart(started)
+	if link := started.Link; link != nil {
+		if result.QRLinks, err = qrLinksFrom(*link, time.Now()); err != nil {
+			return nil, err
+		}
+		// Older clients draw device_link_url as the QR: give them the first
+		// signed link, good for its twenty seconds.
+		result.DeviceLinkURL = result.QRLinks[0]
+		if callbackURL != "" {
+			if result.AppLink, err = link.URL(coreeid.LinkWeb2App, "mon", time.Now()); err != nil {
+				return nil, err
+			}
+		}
+		s.keepLink(started.SessionID, *link, started.ExpiresAt)
+	}
+	return result, nil
 }
 
 // StartByNationalID pushes an approval request to the citizen's eID Mongolia app.

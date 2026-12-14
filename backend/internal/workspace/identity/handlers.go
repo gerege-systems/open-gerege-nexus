@@ -49,6 +49,24 @@ func (h *Handlers) HandleEIDStart(w http.ResponseWriter, r *http.Request) {
 	httpx.JSON(w, http.StatusOK, started)
 }
 
+// HandleEIDLink gives the next run of a device-link session's signed QR links
+// (eID RP-API v3: a QR goes stale after about twenty seconds).
+func (h *Handlers) HandleEIDLink(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		SessionID string `json:"session_id"`
+	}
+	if httpx.DecodeLimited(r, &req, 4<<10) != nil || strings.TrimSpace(req.SessionID) == "" {
+		httpx.Error(w, http.StatusBadRequest, "session_id is required")
+		return
+	}
+	links, err := h.eidSvc.QRLinks(req.SessionID)
+	if err != nil {
+		httpx.Error(w, http.StatusNotFound, "no such eID session")
+		return
+	}
+	httpx.JSON(w, http.StatusOK, links)
+}
+
 func (h *Handlers) HandleEIDStartByNationalID(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		NationalID  string `json:"national_id"`
