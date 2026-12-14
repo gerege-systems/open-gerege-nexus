@@ -2,7 +2,9 @@ package eidsign
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"net"
 	"net/http"
@@ -219,5 +221,39 @@ func TestProductionRefusesAnEphemeralDocumentSigner(t *testing.T) {
 	}
 	if _, err := resolveSigner(Config{}); err != nil {
 		t.Fatalf("development should fall back to a self-signed key: %v", err)
+	}
+}
+
+// The RP-API v3 is asked as documented: no /v3 under rp.eidmongolia.mn, the
+// digest under signatureProtocolParameters, the interactions one base64
+// string, and vc answered either bare or wrapped.
+func TestTheSignatureIsAskedAsTheRPAPIDocumentsIt(t *testing.T) {
+	var path string
+	var body map[string]any
+	u, _ := newTestUsecase(t, func(w http.ResponseWriter, r *http.Request) {
+		path = r.URL.Path
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		_, _ = w.Write([]byte(`{"sessionID":"eid-1","vc":"4722"}`))
+	})
+	started, err := u.InitDigest(context.Background(), "МА74101813", "Иргэн", strings.Repeat("ab", 32), "Гэрээ", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if path != "/signature/notification/etsi/PNOMN-МА74101813" || started.VerificationCode != "4722" {
+		t.Fatalf("path %q, code %q", path, started.VerificationCode)
+	}
+	params, _ := body["signatureProtocolParameters"].(map[string]any)
+	ia, _ := body["interactions"].(string)
+	decoded, _ := base64.StdEncoding.DecodeString(ia)
+	if body["signatureProtocol"] != "RAW_DIGEST_SIGNATURE" || params["digest"] != "q6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6s=" ||
+		!strings.Contains(string(decoded), "Гэрээ") || body["digest"] != nil {
+		t.Fatalf("body: %v", body)
+	}
+	if got := verificationCode(json.RawMessage(`{"type":"numeric4","value":"1234"}`)); got != "1234" {
+		t.Fatalf("wrapped vc: %q", got)
+	}
+	legacy := &usecase{cfg: Config{V3BaseURL: "https://eidmongolia.mn"}}
+	if got := legacy.endpoint("/session/x"); got != "https://eidmongolia.mn/v3/session/x" {
+		t.Fatalf("legacy base: %s", got)
 	}
 }
